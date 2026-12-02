@@ -24,6 +24,47 @@ const db = new pg.Pool({
     max: 5,
 });
 
+// ── Lesson progress ─────────────────────────────────────────────────────────
+// Which lessons each user has finished, by lesson id — not just how many. The app keeps the
+// user right after the furthest finished lesson in today's catalog order, so adding or moving
+// lessons (in hyperlekce) no longer shifts anyone's progress. lesson_title is a backup: a lesson
+// deleted and created again gets a new id, and is then recognised by its title. There's no
+// foreign key to lessons on purpose — the record (and its title) must survive such a delete.
+
+// Lesson order exactly as the app shows it (same ORDER BY as hyperlekce's /api/data)
+const CATALOG_SQL = `
+    SELECT l.id, l.title,
+           ROW_NUMBER() OVER (ORDER BY sl.position NULLS LAST, sl.id,
+                                       s.position NULLS LAST, s.id,
+                                       l.position NULLS LAST, l.id) AS pos
+    FROM lessons l
+    JOIN sections s ON s.id = l.section_id
+    JOIN superLessons sl ON sl.id = s.super_lesson_id`;
+
+// Runs on every start; only adds what's missing.
+async function ensureLessonProgress() {
+    await db.query(`
+        CREATE TABLE IF NOT EXISTS user_lessons (
+            user_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            lesson_id integer NOT NULL,
+            lesson_title text,
+            completed_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (user_id, lesson_id)
+        )`);
+    // Users from before this table only have a count (users.lessons): turn it into the first
+    // N lessons of the current catalog, once per user.
+    const converted = await db.query(`
+        WITH catalog AS (${CATALOG_SQL})
+        INSERT INTO user_lessons (user_id, lesson_id, lesson_title)
+        SELECT u.id, c.id, c.title
+        FROM users u
+        JOIN catalog c ON c.pos <= u.lessons
+        WHERE COALESCE(u.lessons, 0) > 0
+          AND NOT EXISTS (SELECT 1 FROM user_lessons ul WHERE ul.user_id = u.id)
+        ON CONFLICT DO NOTHING`);
+    if (converted.rowCount) console.log(`Lesson progress: converted ${converted.rowCount} finished lessons from counts`);
+}
+
 app.use(bodyParser.urlencoded({ extended: true }));
 app.use(express.json());
 
@@ -198,8 +239,19 @@ app.get('/api/user/profile', authenticateToken, verifyAndResetDailyHearts, async
              FROM users WHERE id = $1`,
             [req.user.userId]
         );
+        if (!result.rows.length) return res.status(404).json({ error: 'User not found' });
 
-        return res.json(result.rows[0]);
+        // The finished lessons (id + title as a backup), so the app can place the user in the
+        // catalog by WHICH lessons are done. `lessons` stays their count (older app versions use it).
+        const finished = await db.query(
+            `SELECT lesson_id, lesson_title FROM user_lessons WHERE user_id = $1 ORDER BY completed_at`,
+            [req.user.userId]
+        );
+
+        return res.json({
+            ...result.rows[0],
+            completed_lessons: finished.rows.map(r => ({ id: String(r.lesson_id), title: r.lesson_title })),
+        });
     } catch (err) {
         console.error('Error fetching profile payload:', err);
         res.status(500).json({ error: 'Internal server error' });
@@ -541,7 +593,8 @@ app.post('/api/revenuecat/webhook', async (req, res) => {
 
 
 // Delete the logged-in user's account. Everything we keep about a user (progress, hearts,
-// coins, streak, notes, premium) lives in their users row, so deleting it removes all of it.
+// coins, streak, notes, premium) lives in their users row, so deleting it removes all of it
+// (the finished lessons in user_lessons go with it: ON DELETE CASCADE).
 // A Google Play subscription is NOT cancelled by this — the app tells the user to cancel it
 // in Google Play first. With REVENUECAT_SECRET_KEY set, the RevenueCat customer is deleted too.
 app.delete('/api/user', authenticateToken, async (req, res) => {
@@ -601,9 +654,19 @@ app.post('/api/user/lose-heart', authenticateToken, async (req, res) => {
 
 app.post('/api/user/lesson-finish', authenticateToken, async (req, res) => {
     try {
-        const { position } = req.body;
-        if (typeof position !== 'number' || position < 1) {
-            return res.status(400).json({ error: "Missing or invalid 'position' in body" });
+        const userId = req.user.userId;
+        const { lessonId, position } = req.body;
+
+        // Which lesson was finished: by id (current app), or by its position in today's
+        // catalog (older app versions only send that)
+        let lesson = null;
+        if (lessonId != null && Number.isInteger(Number(lessonId))) {
+            lesson = (await db.query(`SELECT id, title FROM lessons WHERE id = $1`, [Number(lessonId)])).rows[0];
+        } else if (typeof position === 'number' && position >= 1) {
+            lesson = (await db.query(`SELECT id, title FROM (${CATALOG_SQL}) c WHERE pos = $1`, [position])).rows[0];
+        }
+        if (!lesson) {
+            return res.status(400).json({ error: "Missing or unknown 'lessonId' / 'position' in body" });
         }
 
         // Finishing any lesson counts as activity today — update the daily streak.
@@ -620,50 +683,58 @@ app.post('/api/user/lesson-finish', authenticateToken, async (req, res) => {
                  last_active = CURRENT_DATE
              WHERE id = $1
              RETURNING streak`,
-            [req.user.userId]
+            [userId]
         );
-        const updatedStreak = streakResult.rows[0]?.streak;
+        if (streakResult.rows.length === 0) {
+            return res.status(404).json({ error: "User not found" });
+        }
+        const updatedStreak = streakResult.rows[0].streak;
 
         // Coin reward: a flat 20 plus the current streak (the streak bonus caps at 20).
         const reward = 20 + Math.min(updatedStreak || 0, 20);
 
-        // Only increment (and pay out coins) if this is the user's next-up lesson (lessons + 1).
-        // Coins are awarded on first completion only — replays don't pay, to avoid farming.
-        const result = await db.query(
-            `UPDATE users
-             SET lessons = COALESCE(lessons, 0) + 1,
-                 coins = COALESCE(coins, 0) + $3
-             WHERE id = $1 AND COALESCE(lessons, 0) + 1 = $2
-             RETURNING lessons, coins, xp`,
-            [req.user.userId, position, reward]
+        // A lesson that was deleted and created again has a new id. If the user had finished the
+        // old one (same title, title unique in the catalog), move that record over: it counts as
+        // a replay, not a new lesson — no second payout.
+        const relinked = await db.query(
+            `UPDATE user_lessons SET lesson_id = $2
+             WHERE ctid = (
+                 SELECT ul.ctid FROM user_lessons ul
+                 WHERE ul.user_id = $1 AND ul.lesson_title = $3
+                   AND NOT EXISTS (SELECT 1 FROM lessons l WHERE l.id = ul.lesson_id)
+                 LIMIT 1)
+               AND NOT EXISTS (SELECT 1 FROM user_lessons x WHERE x.user_id = $1 AND x.lesson_id = $2)
+               AND (SELECT COUNT(*) FROM lessons WHERE title = $3) = 1`,
+            [userId, lesson.id, lesson.title]
         );
 
-        if (result.rows.length === 0) {
-            // No row updated — either user not found OR this was a replay of a finished lesson.
-            const userRow = await db.query(
-                `SELECT lessons, coins, xp FROM users WHERE id = $1`,
-                [req.user.userId]
-            );
-            if (userRow.rows.length === 0) {
-                return res.status(404).json({ error: "User not found" });
-            }
-            return res.json({
-                success: true,
-                updatedLessons: userRow.rows[0].lessons,
-                updatedCoins: userRow.rows[0].coins,
-                coinsAwarded: 0,
-                updatedStreak,
-                wasReplay: true,
-            });
-        }
+        // Coins are awarded on the first completion of each lesson only — replays don't pay,
+        // to avoid farming. Any lesson counts, including ones added before the user's place.
+        const inserted = await db.query(
+            `INSERT INTO user_lessons (user_id, lesson_id, lesson_title) VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING RETURNING lesson_id`,
+            [userId, lesson.id, lesson.title]
+        );
+        const firstTime = inserted.rowCount > 0 && relinked.rowCount === 0;
+
+        // users.lessons stays the number of finished lessons (stats, older app versions)
+        const result = await db.query(
+            `UPDATE users
+             SET lessons = (SELECT COUNT(*) FROM user_lessons WHERE user_id = $1),
+                 coins = COALESCE(coins, 0) + $2
+             WHERE id = $1
+             RETURNING lessons, coins, xp`,
+            [userId, firstTime ? reward : 0]
+        );
 
         return res.json({
             success: true,
+            lessonId: String(lesson.id),
             updatedLessons: result.rows[0].lessons,
             updatedCoins: result.rows[0].coins,
-            coinsAwarded: reward,
+            coinsAwarded: firstTime ? reward : 0,
             updatedStreak,
-            wasReplay: false,
+            wasReplay: !firstTime,
         });
     } catch (err) {
         console.error(err);
@@ -1019,7 +1090,16 @@ if (existsSync(distPath)) {
 }
 
 
-app.listen(port, () => {
-  console.log(`Server running on port ${port}`);
-});
+// Start only once the lesson-progress table is ready. If that fails the process exits, so on
+// Render the new deploy fails and the previous one keeps running.
+ensureLessonProgress()
+  .then(() => {
+    app.listen(port, () => {
+      console.log(`Server running on port ${port}`);
+    });
+  })
+  .catch(err => {
+    console.error('Could not prepare the lesson progress table:', err);
+    process.exit(1);
+  });
 
